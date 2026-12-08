@@ -2,27 +2,27 @@
 
 A high-performance, zero-dependency JSON parser, query engine, and serializer written in pure Visual Basic 6.
 
-Designed using data-oriented parallel scalar arrays (`Byte()` and `Long()` vectors), direct UTF-16 integer buffer writes via `CopyMemory`, and zero-copy `SAFEARRAY` views, **JSonFast** and **JSonWrite** eliminate COM object overhead, `Variant` tree allocations, and `BSTR` string concatenation churn -- achieving **275-322 MB/s** sustained parsing throughput on multi-megabyte payloads (and **450-638 MB/s** on small payloads) alongside **60.55 MB/s** typed serialization throughput in native compiled mode.
+Built on flat `Byte()` and `Long()` arrays and direct memory buffers via `CopyMemory`, **JSonFast** and **JSonWrite** avoid heavy `Collection`/`Dictionary` object trees, `Variant` overhead, and slow string concatenation -- achieving **275-322 MB/s** sustained parsing speed on multi-megabyte payloads (and **450-638 MB/s** on small payloads) alongside **60.55 MB/s** typed serialization speed in native compiled mode.
 
 ## Features
 
 ### `JSonFast.cls` (Parser & Query Engine)
-* **Zero-Allocation Lazy Evaluation & Key Matching:** Tokenizes raw UTF-8 byte streams into flat parallel arrays (`Parse`, `ParseBytes`, `ParseFile`), matches object keys directly against UTF-8 bytes without allocating BSTRs (`KeyMatchesTarget`), and decodes strings on demand only when queried.
-* **Path & Typed Lookups:** Default `Item` property (`parser("user/name")`) with automatic unescaping (including escaped keys), plus `ItemAsLong`, `ItemAsDouble`, `ItemAsBoolean`, `ItemAsDate` (direct-byte ISO 8601 parsing with UTC/local timezone conversion), `GetRaw` (supporting nested containers via `TokTail`), and `Exists`.
+* **Lazy Evaluation & Fast Key Lookup:** Tokenizes raw UTF-8 byte data into flat arrays (`Parse`, `ParseBytes`, `ParseFile`), matches object keys directly against UTF-8 bytes without creating temporary VB strings, and decodes string values on demand only when queried.
+* **Path & Typed Lookups:** Default `Item` property (`parser("user/name")`) with automatic unescaping (including escaped keys), plus `ItemAsLong`, `ItemAsDouble`, `ItemAsBoolean`, `ItemAsDate` (direct ISO 8601 parsing with UTC/local timezone conversion), `GetRaw` (for nested objects and arrays), and `Exists`.
 * **Configurable Comparison & Diagnostics:** `CompareMode` (`vbTextCompare` default or `vbBinaryCompare`), `LastErrorContext`, `MAX_DEPTH = 512` nesting protection, `Clear`, and `TrimExcess`.
-* **Low-Level Token Walkers:** `EnumerateArray`, `EnumerateObject`, `GetArrayItem`, `GetObjectValue`, `GetFirstChild`, and `GetNextSibling` for `O(1)` sibling traversal without path-splitting overhead.
+* **Low-Level Token Walkers:** `EnumerateArray`, `EnumerateObject`, `GetArrayItem`, `GetObjectValue`, `GetFirstChild`, and `GetNextSibling` for fast sibling traversal without path-splitting overhead.
 * **Strict Validation Mode:** Optional `Strict = True` flag to validate literals (`true`, `false`, `null`), reject trailing commas, and reject trailing data after the root container.
-* **Formatting Utilities:** Fast 2-byte UTF-16 `Integer()` array implementations of `PrettyPrint(sInput, [indentSpaces])`, `Minify`, `Escape`, and `UnEscape`.
+* **Formatting Utilities:** Fast `Integer()` array implementations of `PrettyPrint(sInput, [indentSpaces])`, `Minify`, `Escape`, and `UnEscape`.
 
 ### `JSonWrite.cls` (Serializer)
-* **Streaming Builder API:** `BeginObject`, `BeginArray`, `Add`, `AddValue`, `WriteKey`, `AddRaw`, `WriteRawJson`, `EndObject`, and `EndArray` (with scope mismatch validation) write directly into a pre-allocated UTF-16 `Integer()` buffer with zero intermediate objects.
-* **Typed Streaming Fast-Paths:** `AddString`, `AddLong`, `AddBoolean`, and `AddNull` bypass `Variant` boxing and runtime dispatch for maximum throughput on hot loops.
-* **Zero-Copy Hybrid `Serialize(vData)`:** Uses direct `SAFEARRAY` `pvData` views and cached COM `vtable` calls (`DispCallFunc`) to serialize 2D key-value `Variant` arrays (`{object}`), 1D `Variant` arrays (`[array]`), `VBA.Collection` objects, late-bound `Scripting.Dictionary` trees (no `scrrun.dll` reference required), and scalars (`String`, numbers with exact IEEE 754 `NaN`/`Infinity` -> `null` handling, `Boolean`, `Date`, `Null`), guarded by `MAX_DEPTH = 512`.
+* **Streaming Builder API:** `BeginObject`, `BeginArray`, `Add`, `AddValue`, `WriteKey`, `AddRaw`, `WriteRawJson`, `EndObject`, and `EndArray` (with scope mismatch validation) write directly into a pre-allocated `Integer()` character buffer with no intermediate string concatenation or object allocations.
+* **Typed Streaming Fast-Paths:** `AddString`, `AddLong`, `AddBoolean`, and `AddNull` skip `Variant` overhead for maximum speed in tight loops.
+* **Flexible `Serialize(vData)`:** Reads VB6 arrays and objects directly in memory to serialize 2D key-value `Variant` arrays (`{object}`), 1D `Variant` arrays (`[array]`), `VBA.Collection` objects, late-bound `Scripting.Dictionary` trees (no `scrrun.dll` reference required), and standard VB6 values (`String`, numbers with safe `NaN`/`Infinity` -> `null` handling, `Boolean`, `Date`, `Null`), guarded by `MAX_DEPTH = 512`.
 * **Clean URLs & Cached Time Zone:** Forward slashes (`/`) are left unescaped by default (`EscapeForwardSlash = False`, toggleable to `True`), and OS time zone bias (`RefreshTimeZone`) handles both DST and non-DST zones for ISO 8601 UTC formatting.
-* **Direct UTF-8 Output & File Export:** `ToString()`, `ToUtf8Bytes()`, `TrimExcess()`, and `SaveToFile(path, [writeBom])` for direct Unicode-safe UTF-8 disk writes via Win32 `CreateFileW`.
+* **Direct UTF-8 Output & File Export:** `ToString()`, `ToUtf8Bytes()`, `TrimExcess()`, and `SaveToFile(path, [writeBom])` for direct Unicode-safe UTF-8 disk writes via Windows API `CreateFileW`.
 
 ### `frmExamples.frm` (Interactive Showcase)
-* Includes 10 runnable examples covering basic/typed lookups, array iteration, low-level token walkers, ISO dates, raw sub-tree slicing, strict mode error handling, streaming writes (including typed fast-paths), array/dictionary serialization, zero-copy UTF-8 round-trip pipelines, and direct UTF-8 file export.
+* Includes 10 runnable examples covering basic/typed lookups, array iteration, low-level token walkers, ISO dates, raw sub-tree slicing, strict mode error handling, streaming writes (including typed fast-paths), array/dictionary serialization, direct UTF-8 `Byte()` round-trip pipelines, and direct UTF-8 file export.
 
 ## Performance Benchmarks
 
