@@ -1,14 +1,22 @@
 VERSION 5.00
 Begin VB.Form frmExamples 
    Caption         =   "JsonFast & JsonWrite - Complete Usage Examples"
-   ClientHeight    =   7575
+   ClientHeight    =   8295
    ClientLeft      =   120
    ClientTop       =   465
    ClientWidth     =   11055
    LinkTopic       =   "Form1"
-   ScaleHeight     =   7575
+   ScaleHeight     =   8295
    ScaleWidth      =   11055
    StartUpPosition =   2  'CenterScreen
+   Begin VB.CommandButton cmdBenchmarks 
+      Caption         =   "11. Benchmarks && Tests..."
+      Height          =   495
+      Left            =   240
+      TabIndex        =   11
+      Top             =   7560
+      Width           =   2895
+   End
    Begin VB.CommandButton cmdSaveFile 
       Caption         =   "10. Save To UTF-8 File"
       Height          =   495
@@ -99,7 +107,7 @@ Begin VB.Form frmExamples
          Italic          =   0   'False
          Strikethrough   =   0   'False
       EndProperty
-      Height          =   7095
+      Height          =   7815
       Left            =   3360
       MultiLine       =   -1  'True
       ScrollBars      =   3  'Both
@@ -217,7 +225,7 @@ Private Sub cmdFastWalkers_Click()
     sOut = "=== 3. LOW-LEVEL TOKEN WALKERS ===" & vbCrLf & _
            "(best for large arrays/objects where Split() overhead matters)" & vbCrLf & vbCrLf
 
-    ' A. EnumerateArray jumps directly to the first child token of the array
+    ' EnumerateArray jumps directly to the first child token of the array
     sOut = sOut & "--- EnumerateArray(""records"") ---" & vbCrLf
     itemIdx = parser.EnumerateArray("records")
 
@@ -233,7 +241,7 @@ Private Sub cmdFastWalkers_Click()
         itemIdx = parser.GetNextSibling(itemIdx)
     Loop
 
-    ' B. GetArrayItem grabs a specific element by index directly from an array token
+    ' GetArrayItem grabs a specific element by index directly from an array token
     sOut = sOut & vbCrLf & "--- GetArrayItem (direct index 1) ---" & vbCrLf
     secondRecIdx = parser.GetArrayItem(GetRecordsArrayToken(parser), 1&)
     If secondRecIdx <> -1 Then
@@ -241,7 +249,7 @@ Private Sub cmdFastWalkers_Click()
         sOut = sOut & "Record #1 domain: " & parser.GetValueString(domIdx) & vbCrLf
     End If
 
-    ' C. EnumerateObject walks all key/value pairs inside an object path
+    ' EnumerateObject walks all key/value pairs inside an object path
     sOut = sOut & vbCrLf & "--- EnumerateObject(""config"") ---" & vbCrLf
     keyIdx = parser.EnumerateObject("config")
     Do While keyIdx <> -1
@@ -644,3 +652,10 @@ Private Sub cmdSaveFile_Click()
 End Sub
 
 
+Private Sub cmdBenchmarks_Click()
+    frmBenchmark.Show
+End Sub
+
+Private Sub Form_Load()
+
+End Sub

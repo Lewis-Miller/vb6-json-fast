@@ -1,28 +1,29 @@
 ﻿# JSonFast & JSonWrite for Visual Basic 6
 
-A high-performance, zero-dependency JSON parser, query engine, and serializer written in pure Visual Basic 6.
+A fast JSON parser, query engine, and serializer for Visual Basic 6 with no external dependencies
 
 Built on flat `Byte()` and `Long()` arrays and direct memory buffers via `CopyMemory`, **JSonFast** and **JSonWrite** avoid heavy `Collection`/`Dictionary` object trees, `Variant` overhead, and slow string concatenation -- achieving **275-322 MB/s** sustained parsing speed on multi-megabyte payloads (and **450-638 MB/s** on small payloads) alongside **60.55 MB/s** typed serialization speed in native compiled mode.
 
 ## Features
 
 ### `JSonFast.cls` (Parser & Query Engine)
-* **Lazy Evaluation & Fast Key Lookup:** Tokenizes raw UTF-8 byte data into flat arrays (`Parse`, `ParseBytes`, `ParseFile`), matches object keys directly against UTF-8 bytes without creating temporary VB strings, and decodes string values on demand only when queried.
-* **Path & Typed Lookups:** Default `Item` property (`parser("user/name")`) with automatic unescaping (including escaped keys), plus `ItemAsLong`, `ItemAsDouble`, `ItemAsBoolean`, `ItemAsDate` (direct ISO 8601 parsing with UTC/local timezone conversion), `GetRaw` (for nested objects and arrays), and `Exists`.
-* **Configurable Comparison & Diagnostics:** `CompareMode` (`vbTextCompare` default or `vbBinaryCompare`), `LastErrorContext`, `MAX_DEPTH = 512` nesting protection, `Clear`, and `TrimExcess`.
-* **Low-Level Token Walkers:** `EnumerateArray`, `EnumerateObject`, `GetArrayItem`, `GetObjectValue`, `GetFirstChild`, and `GetNextSibling` for fast sibling traversal without path-splitting overhead.
-* **Strict Validation Mode:** Optional `Strict = True` flag to validate literals (`true`, `false`, `null`), reject trailing commas, and reject trailing data after the root container.
+* **Lazy Evaluation & Fast Key Lookup:** Tokenizes raw UTF-8 byte data into flat arrays (`Parse`, `ParseBytes`, `ParseFile`), matches object keys directly against UTF-8 bytes without creating temp VB strings, and decodes strings only when queried
+* **Path & Typed Lookups:** Default `Item` property (`parser("user/name")`) with auto-unescaping (including escaped keys), plus `ItemAsLong`, `ItemAsDouble`, `ItemAsBoolean`, `ItemAsDate` (ISO 8601 parsing with UTC/local timezone conversion), `GetRaw` (for nested objects and arrays), and `Exists`.
+* **Comparison & Diagnostics:** `CompareMode` (`vbTextCompare` default or `vbBinaryCompare`), `LastErrorContext`, `MAX_DEPTH = 512` nesting guard, `Clear`, and `TrimExcess`
+* **Low-Level Token Walkers:** `EnumerateArray`, `EnumerateObject`, `GetArrayItem`, `GetObjectValue`, `GetFirstChild`, and `GetNextSibling` for fast sibling traversal without splitting paths.
+* **Strict Mode:** Optional `Strict = True` flag validates `true`/`false`/`null` literals and rejects trailing commas or trailing data after the root container
 * **Formatting Utilities:** Fast `Integer()` array implementations of `PrettyPrint(sInput, [indentSpaces])`, `Minify`, `Escape`, and `UnEscape`.
 
 ### `JSonWrite.cls` (Serializer)
-* **Streaming Builder API:** `BeginObject`, `BeginArray`, `Add`, `AddValue`, `WriteKey`, `AddRaw`, `WriteRawJson`, `EndObject`, and `EndArray` (with scope mismatch validation) write directly into a pre-allocated `Integer()` character buffer with no intermediate string concatenation or object allocations.
+* **Streaming Builder API:** `BeginObject`, `BeginArray`, `Add`, `AddValue`, `WriteKey`, `AddRaw`, `WriteRawJson`, `EndObject`, and `EndArray` (with scope mismatch checks) write into a pre-allocated `Integer()` buffer with no intermediate string concatenation or object allocations
 * **Typed Streaming Fast-Paths:** `AddString`, `AddLong`, `AddBoolean`, and `AddNull` skip `Variant` overhead for maximum speed in tight loops.
-* **Flexible `Serialize(vData)`:** Reads VB6 arrays and objects directly in memory to serialize 2D key-value `Variant` arrays (`{object}`), 1D `Variant` arrays (`[array]`), `VBA.Collection` objects, late-bound `Scripting.Dictionary` trees (no `scrrun.dll` reference required), and standard VB6 values (`String`, numbers with safe `NaN`/`Infinity` -> `null` handling, `Boolean`, `Date`, `Null`), guarded by `MAX_DEPTH = 512`.
-* **Clean URLs & Cached Time Zone:** Forward slashes (`/`) are left unescaped by default (`EscapeForwardSlash = False`, toggleable to `True`), and OS time zone bias (`RefreshTimeZone`) handles both DST and non-DST zones for ISO 8601 UTC formatting.
-* **Direct UTF-8 Output & File Export:** `ToString()`, `ToUtf8Bytes()`, `TrimExcess()`, and `SaveToFile(path, [writeBom])` for direct Unicode-safe UTF-8 disk writes via Windows API `CreateFileW`.
+* **Flexible `Serialize(vData)`:** Reads VB6 arrays and objects directly in memory to serialize 2D key-value `Variant` arrays (`{object}`), 1D `Variant` arrays (`[array]`), `VBA.Collection` objects, late-bound `Scripting.Dictionary` trees (no `scrrun.dll` ref needed), and standard VB6 values (`String`, numbers with safe `NaN`/`Infinity` -> `null` handling, `Boolean`, `Date`, `Null`), guarded by `MAX_DEPTH = 512`
+* **Clean URLs & Cached Time Zone:** Forward slashes (`/`) stay unescaped by default (`EscapeForwardSlash = False`, toggleable to `True`), and cached OS time zone info (`RefreshTimeZone`) handles both DST and non-DST zones for ISO 8601 UTC output.
+* **UTF-8 Output & File Export:** `ToString()`, `ToUtf8Bytes()`, `TrimExcess()`, and `SaveToFile(path, [writeBom])` for Unicode-safe UTF-8 writes via Windows API `CreateFileW`
 
-### `frmExamples.frm` (Interactive Showcase)
-* Includes 10 runnable examples covering basic/typed lookups, array iteration, low-level token walkers, ISO dates, raw sub-tree slicing, strict mode error handling, streaming writes (including typed fast-paths), array/dictionary serialization, direct UTF-8 `Byte()` round-trip pipelines, and direct UTF-8 file export.
+### `frmExamples.frm` & `frmBenchmark.frm` (Examples & Benchmarks)
+* `frmExamples.frm` runs 10 interactive examples (path/typed lookups, arrays, token walkers, dates, raw slices, strict errors, streaming writes, array/dictionary serialization, UTF-8 `Byte()` round-trips, and UTF-8 file export) plus a button to open the benchmark window
+* `frmBenchmark.frm` includes a parity & edge-case test suite, self-contained parse/write speed benchmarks that generate payloads in memory (no extra files needed), and an optional runner for any `.json` files placed next to the EXE.
 
 ## Performance Benchmarks
 
@@ -96,8 +97,8 @@ Debug.Print writer.ToString()
 writer.SaveToFile App.Path & "\output.json"   ' Direct UTF-8 file export (no BOM)
 ```
 
-## Installation
+## Installation & Running Examples
 
-1. Copy `JSonFast.cls` and `JSonWrite.cls` into your VB6 project directory and add them via **Project -> Add File...**
-2. *(Optional)* Add `frmExamples.frm` to explore all 10 interactive usage scenarios.
-3. No external DLLs, OCXs, or project references are required -- only standard Windows APIs (`kernel32`, `oleaut32`, `msvbvm60`).
+1. Copy `JSonFast.cls` and `JSonWrite.cls` into your VB6 project folder and add them via **Project -> Add File...**
+2. To try the demo and benchmarks, open `Project1.vbp` in VB6 (includes `frmExamples.frm` and `frmBenchmark.frm`) -- compile to native EXE with optimizations enabled to see real benchmark speeds
+3. No external DLLs, OCXs, or project refs are needed -- only standard Windows APIs (`kernel32`, `oleaut32`, `msvbvm60`).
