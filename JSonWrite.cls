@@ -84,6 +84,7 @@ Private Const INVALID_HANDLE_VALUE As Long = -1&
 
 Private Const CP_UTF8 As Long = 65001
 Private Const BUFFER_INITIAL As Long = 32768
+Private Const MAX_DEPTH As Long = 512&
 
 Private Const CC_STDCALL As Long = 4&
 Private Const VTBL_DICT_COUNT As Long = 44&   ' Slot 11: IDictionary::get_Count
@@ -100,7 +101,9 @@ Private m_NeedComma() As Boolean
 Private m_ScopeType() As Byte
 Private m_Depth As Long
 Private m_DepthCap As Long
+Private m_SerDepth As Long
 Private m_ExpectValue As Boolean
+Private m_EscapeSlash As Boolean
 
 ' Reusable scratch buffers
 Private m_CharIn() As Integer
@@ -169,12 +172,37 @@ End Sub
 Public Sub Clear()
     m_Pos = 0&
     m_Depth = 0&
+    m_SerDepth = 0&
     m_ExpectValue = False
     If m_DepthCap > 0& Then
         m_NeedComma(0) = False
         m_ScopeType(0) = 0
     End If
 End Sub
+
+Public Sub TrimExcess()
+    Dim lTargetCap As Long
+
+    lTargetCap = BUFFER_INITIAL
+    If m_Pos >= lTargetCap Then lTargetCap = m_Pos + 1&
+    If m_Cap > lTargetCap Then
+        m_Cap = lTargetCap
+        ReDim Preserve m_Buf(m_Cap - 1&)
+    End If
+
+    If m_CharInCap > 1024& Then
+        m_CharInCap = 1024&
+        ReDim m_CharIn(m_CharInCap - 1&)
+    End If
+End Sub
+
+Public Property Get EscapeForwardSlash() As Boolean
+    EscapeForwardSlash = m_EscapeSlash
+End Property
+
+Public Property Let EscapeForwardSlash(ByVal value As Boolean)
+    m_EscapeSlash = value
+End Property
 
 Public Property Get Length() As Long
     Length = m_Pos
@@ -243,7 +271,10 @@ End Sub
 
 Public Sub EndObject()
     If m_ExpectValue Then Err.Raise vbObjectError + 5024, "JsonWrite", "EndObject called before writing value for key"
-    If m_Depth > 0& Then m_Depth = m_Depth - 1&
+    If m_Depth <= 0& Or m_ScopeType(m_Depth) <> 1 Then
+        Err.Raise vbObjectError + 5024, "JsonWrite", "EndObject called without matching BeginObject"
+    End If
+    m_Depth = m_Depth - 1&
     If m_Pos >= m_Cap Then EnsureCapacity 1&
     m_Buf(m_Pos) = 125       ' '}'
     m_Pos = m_Pos + 1&
@@ -272,7 +303,10 @@ End Sub
 
 Public Sub EndArray()
     If m_ExpectValue Then Err.Raise vbObjectError + 5024, "JsonWrite", "EndArray called before writing value for key"
-    If m_Depth > 0& Then m_Depth = m_Depth - 1&
+    If m_Depth <= 0& Or m_ScopeType(m_Depth) <> 2 Then
+        Err.Raise vbObjectError + 5024, "JsonWrite", "EndArray called without matching BeginArray"
+    End If
+    m_Depth = m_Depth - 1&
     If m_Pos >= m_Cap Then EnsureCapacity 1&
     m_Buf(m_Pos) = 93        ' ']'
     m_Pos = m_Pos + 1&
@@ -282,10 +316,12 @@ End Sub
 Private Sub WriteKeyPrefix(ByRef sKey As String)
     If m_ExpectValue Then Err.Raise vbObjectError + 5024, "JsonWrite", "Missing value for previous key"
     If m_NeedComma(m_Depth) Then
+        If m_Pos >= m_Cap Then EnsureCapacity 1&
         m_Buf(m_Pos) = 44    ' ','
         m_Pos = m_Pos + 1&
     End If
     WriteEscapedString sKey
+    If m_Pos >= m_Cap Then EnsureCapacity 1&
     m_Buf(m_Pos) = 58        ' ':'
     m_Pos = m_Pos + 1&
 End Sub
@@ -325,6 +361,32 @@ Public Sub AddNull(ByRef sKey As String)
     WriteKeyPrefix sKey
     WriteNull
     m_NeedComma(m_Depth) = True
+End Sub
+
+Public Sub AddRaw(ByRef sKey As String, ByRef sRawJson As String)
+    WriteKeyPrefix sKey
+    If LenB(sRawJson) = 0& Then
+        WriteNull
+    Else
+        WriteRawString sRawJson
+    End If
+    m_NeedComma(m_Depth) = True
+    m_ExpectValue = False
+End Sub
+
+Public Sub WriteRawJson(ByRef sRawJson As String)
+    If Not m_ExpectValue And m_NeedComma(m_Depth) Then
+        If m_Pos >= m_Cap Then EnsureCapacity 1&
+        m_Buf(m_Pos) = 44    ' ','
+        m_Pos = m_Pos + 1&
+    End If
+    If LenB(sRawJson) = 0& Then
+        WriteNull
+    Else
+        WriteRawString sRawJson
+    End If
+    m_NeedComma(m_Depth) = True
+    m_ExpectValue = False
 End Sub
 
 ' Adds a standalone value inside an active array (or root)
@@ -397,9 +459,14 @@ Private Sub WriteEscapedString(ByRef sText As String)
                 m_Buf(m_Pos + 1&) = 92
                 m_Pos = m_Pos + 2&
             Case 47    ' /
-                m_Buf(m_Pos) = 92
-                m_Buf(m_Pos + 1&) = 47
-                m_Pos = m_Pos + 2&
+                If m_EscapeSlash Then
+                    m_Buf(m_Pos) = 92
+                    m_Buf(m_Pos + 1&) = 47
+                    m_Pos = m_Pos + 2&
+                Else
+                    m_Buf(m_Pos) = 47
+                    m_Pos = m_Pos + 1&
+                End If
             Case 8     ' \b
                 m_Buf(m_Pos) = 92
                 m_Buf(m_Pos + 1&) = 98
@@ -504,14 +571,28 @@ End Sub
 Private Sub WriteNumber(ByRef vNum As Variant)
     Dim vt As Integer
     Dim sNum As String
+    Dim dblVal As Double
+    Dim hiDWord As Long
+    Dim sngVal As Single
+    Dim sngBits As Long
+
     vt = VarType(vNum)
     If vt = vbLong Or vt = vbInteger Or vt = vbByte Then
         WriteLongDirect CLng(vNum)
         Exit Sub
     End If
-    ' Guard against IEEE 754 NaN (v <> v) or Infinity
-    If vt = vbDouble Or vt = vbSingle Then
-        If vNum <> vNum Or Abs(vNum) > 1.79769313486231E+308 Then
+    ' Guard against IEEE 754 NaN or Infinity via raw exponent bits
+    If vt = vbDouble Then
+        dblVal = CDbl(vNum)
+        CopyMemory hiDWord, ByVal VarPtr(dblVal) + 4&, 4&
+        If (hiDWord And &H7FF00000) = &H7FF00000 Then
+            WriteNull
+            Exit Sub
+        End If
+    ElseIf vt = vbSingle Then
+        sngVal = CSng(vNum)
+        CopyMemory sngBits, ByVal VarPtr(sngVal), 4&
+        If (sngBits And &H7F800000) = &H7F800000 Then
             WriteNull
             Exit Sub
         End If
@@ -525,16 +606,20 @@ Private Sub WriteNumber(ByRef vNum As Variant)
     WriteRawString sNum
 End Sub
 
-
+'call this on long running code to refresh daylight savings time bias
 Public Sub RefreshTimeZone()
     Dim tzi As TIME_ZONE_INFORMATION
     Dim lngResult As Long
     Dim lAbsBias As Long
     Dim sSign As String
     lngResult = GetTimeZoneInformation(tzi)
-    If lngResult <> 0& Then
+    If lngResult <> -1& Then
         m_TzBias = tzi.Bias
-        If lngResult = 2& Then m_TzBias = m_TzBias + tzi.DaylightBias
+        If lngResult = 1& Then
+            m_TzBias = m_TzBias + tzi.StandardBias
+        ElseIf lngResult = 2& Then
+            m_TzBias = m_TzBias + tzi.DaylightBias
+        End If
     Else
         m_TzBias = 0&
     End If
@@ -638,6 +723,8 @@ Public Sub WriteVariantValue(vData As Variant)
             pObj = ObjPtr(objRef)
             If pObj = 0& Then
                 WriteNull
+            ElseIf TypeOf objRef Is Collection Then
+                WriteCollection objRef
             Else
                 CopyMemory lVTable, ByVal pObj, 4&
                 If lVTable = m_DictVTable And m_DictVTable <> 0& Then
@@ -656,6 +743,51 @@ Public Sub WriteVariantValue(vData As Variant)
 End Sub
 
 
+Private Sub WriteCollection(ByVal col As Collection)
+    Dim lCount As Long
+    Dim i As Long
+
+    If m_SerDepth >= MAX_DEPTH Then
+        Err.Raise vbObjectError + 5027, "JsonWrite", "Maximum JSON serialization depth exceeded"
+    End If
+    m_SerDepth = m_SerDepth + 1&
+    On Error GoTo ErrCleanup
+
+    lCount = col.Count
+    If lCount <= 0& Then
+        If m_Pos + 2& >= m_Cap Then EnsureCapacity 2&
+        m_Buf(m_Pos) = 91       ' '['
+        m_Buf(m_Pos + 1&) = 93  ' ']'
+        m_Pos = m_Pos + 2&
+        m_SerDepth = m_SerDepth - 1&
+        Exit Sub
+    End If
+
+    If m_Pos + lCount + 2& >= m_Cap Then EnsureCapacity lCount + 2&
+    m_Buf(m_Pos) = 91           ' '['
+    m_Pos = m_Pos + 1&
+    WriteVariantValue col(1&)
+    For i = 2& To lCount
+        If m_Pos >= m_Cap Then EnsureCapacity 1&
+        m_Buf(m_Pos) = 44       ' ','
+        m_Pos = m_Pos + 1&
+        WriteVariantValue col(i)
+    Next i
+    If m_Pos >= m_Cap Then EnsureCapacity 1&
+    m_Buf(m_Pos) = 93           ' ']'
+    m_Pos = m_Pos + 1&
+
+    m_SerDepth = m_SerDepth - 1&
+    Exit Sub
+
+ErrCleanup:
+    Dim lErr As Long, sSrc As String, sDesc As String
+    lErr = Err.Number: sSrc = Err.Source: sDesc = Err.Description
+    m_SerDepth = m_SerDepth - 1&
+    On Error GoTo 0
+    Err.Raise lErr, sSrc, sDesc
+End Sub
+
 ' Serializes a late-bound Scripting.Dictionary via cached vtable + DispCallFunc
 Private Sub WriteDictionary(ByVal pDict As Long)
     Dim lCount As Long
@@ -666,6 +798,12 @@ Private Sub WriteDictionary(ByVal pDict As Long)
     Dim vtArg As Integer
     Dim hr As Long
     Dim vRet As Variant
+
+    If m_SerDepth >= MAX_DEPTH Then
+        Err.Raise vbObjectError + 5027, "JsonWrite", "Maximum JSON serialization depth exceeded"
+    End If
+    m_SerDepth = m_SerDepth + 1&
+
     pArgVar = VarPtr(vArg)
     ' 1. Call IDictionary::get_Count(&lCount) via vtable offset 44
     vtArg = vbLong Or &H4000
@@ -673,12 +811,16 @@ Private Sub WriteDictionary(ByVal pDict As Long)
     CopyMemory ByVal pArgVar + 8&, VarPtr(lCount), 4&
     hr = DispCallFunc(pDict, VTBL_DICT_COUNT, CC_STDCALL, vbLong, 1&, vtArg, pArgVar, vRet)
     CopyMemory ByVal pArgVar, 0, 2&
-    If hr < 0& Then Err.Raise hr, "JsonWrite", "Dictionary get_Count failed"
+    If hr < 0& Then
+        m_SerDepth = m_SerDepth - 1&
+        Err.Raise hr, "JsonWrite", "Dictionary get_Count failed"
+    End If
     If lCount <= 0& Then
         If m_Pos + 2& >= m_Cap Then EnsureCapacity 2&
         m_Buf(m_Pos) = 123        ' '{'
         m_Buf(m_Pos + 1&) = 125   ' '}'
         m_Pos = m_Pos + 2&
+        m_SerDepth = m_SerDepth - 1&
         Exit Sub
     End If
     ' 2. Call IDictionary::Keys(&vKeys) and IDictionary::Items(&vItems) via vtable
@@ -688,12 +830,16 @@ Private Sub WriteDictionary(ByVal pDict As Long)
     hr = DispCallFunc(pDict, VTBL_DICT_KEYS, CC_STDCALL, vbLong, 1&, vtArg, pArgVar, vRet)
     If hr < 0& Then
         CopyMemory ByVal pArgVar, 0, 2&
+        m_SerDepth = m_SerDepth - 1&
         Err.Raise hr, "JsonWrite", "Dictionary Keys failed"
     End If
     CopyMemory ByVal pArgVar + 8&, VarPtr(vItems), 4&
     hr = DispCallFunc(pDict, VTBL_DICT_ITEMS, CC_STDCALL, vbLong, 1&, vtArg, pArgVar, vRet)
     CopyMemory ByVal pArgVar, 0, 2&
-    If hr < 0& Then Err.Raise hr, "JsonWrite", "Dictionary Items failed"
+    If hr < 0& Then
+        m_SerDepth = m_SerDepth - 1&
+        Err.Raise hr, "JsonWrite", "Dictionary Items failed"
+    End If
     ' 3. Walk returned Variant() SAFEARRAYs directly without SafeArrayGetElement
     Dim pSAKeys As Long, pSAItems As Long
     Dim pvKeys As Long, pvItems As Long
@@ -708,8 +854,10 @@ Private Sub WriteDictionary(ByVal pDict As Long)
     m_Pos = m_Pos + 1&
     prevPvData = m_ViewSA.pvData
     prevCount = m_ViewSA.cElements
+    On Error GoTo ErrCleanup
     For i = 0& To lCount - 1&
         If i > 0& Then
+            If m_Pos >= m_Cap Then EnsureCapacity 1&
             m_Buf(m_Pos) = 44    ' ','
             m_Pos = m_Pos + 1&
         End If
@@ -720,6 +868,7 @@ Private Sub WriteDictionary(ByVal pDict As Long)
         Else
             WriteEscapedString CStr(m_ViewArr(i))
         End If
+        If m_Pos >= m_Cap Then EnsureCapacity 1&
         m_Buf(m_Pos) = 58        ' ':'
         m_Pos = m_Pos + 1&
         m_ViewSA.pvData = pvItems
@@ -731,6 +880,17 @@ Private Sub WriteDictionary(ByVal pDict As Long)
     If m_Pos >= m_Cap Then EnsureCapacity 1&
     m_Buf(m_Pos) = 125   ' '}'
     m_Pos = m_Pos + 1&
+    m_SerDepth = m_SerDepth - 1&
+    Exit Sub
+
+ErrCleanup:
+    Dim lErr As Long, sSrc As String, sDesc As String
+    lErr = Err.Number: sSrc = Err.Source: sDesc = Err.Description
+    m_ViewSA.pvData = prevPvData
+    m_ViewSA.cElements = prevCount
+    m_SerDepth = m_SerDepth - 1&
+    On Error GoTo 0
+    Err.Raise lErr, sSrc, sDesc
 End Sub
 
 
@@ -746,6 +906,12 @@ Private Sub WriteArrayValue(ByRef vArr As Variant)
     Dim prevCount As Long
     Dim totalVars As Long
     Dim i As Long
+
+    If m_SerDepth >= MAX_DEPTH Then
+        Err.Raise vbObjectError + 5027, "JsonWrite", "Maximum JSON serialization depth exceeded"
+    End If
+    m_SerDepth = m_SerDepth + 1&
+
     CopyMemory vt, ByVal VarPtr(vArr), 2&
     CopyMemory pSA, ByVal VarPtr(vArr) + 8&, 4&
     If (vt And &H4000) <> 0 And pSA <> 0& Then    ' VT_BYREF
@@ -757,15 +923,17 @@ Private Sub WriteArrayValue(ByRef vArr As Variant)
         m_Buf(m_Pos + 1&) = 93   ' ']'
         m_Pos = m_Pos + 2&
         m_ExpectValue = False
+        m_SerDepth = m_SerDepth - 1&
         Exit Sub
     End If
     CopyMemory cDims, ByVal pSA, 2&
     CopyMemory cbElements, ByVal pSA + 4&, 4&
     CopyMemory pvData, ByVal pSA + 12&, 4&
-    ' Fast-path for Variant arrays (vt = vbArray Or vbVariant)
+    ' fast-path for Variant arrays (vt = vbArray Or vbVariant)
     If (vt And &H1FFF) = (vbArray Or vbVariant) And cbElements = 16& Then
         prevPvData = m_ViewSA.pvData
         prevCount = m_ViewSA.cElements
+        On Error GoTo ErrCleanup
         If cDims = 1 Then
             CopyMemory cElements1, ByVal pSA + 16&, 4&
             If cElements1 > 0& Then
@@ -780,6 +948,7 @@ Private Sub WriteArrayValue(ByRef vArr As Variant)
                 m_ViewSA.cElements = cElements1
                 WriteVariantValue m_ViewArr(0&)
                 For i = 1& To cElements1 - 1&
+                    If m_Pos >= m_Cap Then EnsureCapacity 1&
                     m_Buf(m_Pos) = 44    ' ','
                     m_Pos = m_Pos + 1&
                     WriteVariantValue m_ViewArr(i)
@@ -791,6 +960,7 @@ Private Sub WriteArrayValue(ByRef vArr As Variant)
             m_ViewSA.pvData = prevPvData
             m_ViewSA.cElements = prevCount
             m_ExpectValue = False
+            m_SerDepth = m_SerDepth - 1&
             Exit Sub
         ElseIf cDims = 2 Then
             CopyMemory cElements2, ByVal pSA + 16&, 4&   ' Dim 2 count (N pairs)
@@ -811,6 +981,7 @@ Private Sub WriteArrayValue(ByRef vArr As Variant)
                 m_ViewSA.cElements = totalVars
                 For i = 0& To totalVars - 2& Step 2&
                     If i > 0& Then
+                        If m_Pos >= m_Cap Then EnsureCapacity 1&
                         m_Buf(m_Pos) = 44    ' ','
                         m_Pos = m_Pos + 1&
                     End If
@@ -819,6 +990,7 @@ Private Sub WriteArrayValue(ByRef vArr As Variant)
                     Else
                         WriteEscapedString CStr(m_ViewArr(i))
                     End If
+                    If m_Pos >= m_Cap Then EnsureCapacity 1&
                     m_Buf(m_Pos) = 58        ' ':'
                     m_Pos = m_Pos + 1&
                     WriteVariantValue m_ViewArr(i + 1&)
@@ -830,12 +1002,32 @@ Private Sub WriteArrayValue(ByRef vArr As Variant)
             m_ViewSA.pvData = prevPvData
             m_ViewSA.cElements = prevCount
             m_ExpectValue = False
+            m_SerDepth = m_SerDepth - 1&
             Exit Sub
         End If
+        On Error GoTo 0
     End If
     ' Fallback for typed arrays (e.g., Long(), String(), Byte(), Double())
+    On Error GoTo ErrFallback
     WriteTypedArrayFallback vArr, cDims
     m_ExpectValue = False
+    m_SerDepth = m_SerDepth - 1&
+    Exit Sub
+
+ErrCleanup:
+    Dim lErr As Long, sSrc As String, sDesc As String
+    lErr = Err.Number: sSrc = Err.Source: sDesc = Err.Description
+    m_ViewSA.pvData = prevPvData
+    m_ViewSA.cElements = prevCount
+    m_SerDepth = m_SerDepth - 1&
+    On Error GoTo 0
+    Err.Raise lErr, sSrc, sDesc
+
+ErrFallback:
+    lErr = Err.Number: sSrc = Err.Source: sDesc = Err.Description
+    m_SerDepth = m_SerDepth - 1&
+    On Error GoTo 0
+    Err.Raise lErr, sSrc, sDesc
 End Sub
 
 
@@ -852,6 +1044,7 @@ Private Sub WriteTypedArrayFallback(ByRef vArr As Variant, ByVal cDims As Intege
         m_Pos = m_Pos + 1&
         For i = lLow1 To lHigh1
             If i > lLow1 Then
+                If m_Pos >= m_Cap Then EnsureCapacity 1&
                 m_Buf(m_Pos) = 44
                 m_Pos = m_Pos + 1&
             End If
@@ -874,10 +1067,12 @@ Private Sub WriteTypedArrayFallback(ByRef vArr As Variant, ByVal cDims As Intege
         m_Pos = m_Pos + 1&
         For i = lLow2 To lHigh2
             If i > lLow2 Then
+                If m_Pos >= m_Cap Then EnsureCapacity 1&
                 m_Buf(m_Pos) = 44
                 m_Pos = m_Pos + 1&
             End If
             WriteEscapedString CStr(vArr(lLow1, i))
+            If m_Pos >= m_Cap Then EnsureCapacity 1&
             m_Buf(m_Pos) = 58
             m_Pos = m_Pos + 1&
             WriteVariantValue vArr(lValIdx, i)

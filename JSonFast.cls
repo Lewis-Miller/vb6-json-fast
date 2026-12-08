@@ -45,6 +45,7 @@ Private Declare Function WideCharToMultiByte Lib "kernel32" (ByVal CodePage As L
 
 ' --- CONSTANTS ---
 Private Const CP_UTF8 As Long = 65001
+Private Const MAX_DEPTH As Long = 512
 
 ' Token Type Enums
 Public Enum TokenType
@@ -72,7 +73,6 @@ Private TokTail() As Long
 ' --- TRACKING REGISTERS ---
 Private TokenCount As Long
 Private TokensAllocated As Long
-Private TokenBatchSize As Long
 
 ' --- SOURCE BUFFER REGISTERS ---
 Private JsonBytes() As Byte
@@ -80,23 +80,70 @@ Private JsonByteLength As Long
 
 'property vars
 Private m_Strict As Boolean
+Private m_CompareMode As Long
+Private m_LastErrorContext As String
 
 Private Sub Class_Initialize()
-    TokenBatchSize = 100000
-    TokensAllocated = TokenBatchSize
+    m_CompareMode = vbTextCompare
+    Clear
+End Sub
 
-    ReDim TokType(TokensAllocated - 1&)
-    ReDim TokOffset(TokensAllocated - 1&)
-    ReDim TokLength(TokensAllocated - 1&)
-    ReDim TokNext(TokensAllocated - 1&)
-    ReDim TokChild(TokensAllocated - 1&)
-    ReDim TokTail(TokensAllocated - 1&)
+Public Sub Clear()
+    TokenCount = 0
+    TokensAllocated = 0
+    JsonByteLength = 0
+    m_LastErrorContext = ""
+    Erase TokType
+    Erase TokOffset
+    Erase TokLength
+    Erase TokNext
+    Erase TokChild
+    Erase TokTail
+    Erase JsonBytes
+End Sub
 
+Public Sub TrimExcess()
+    If TokenCount <= 0 Then
+        TokensAllocated = 0
+        Erase TokType
+        Erase TokOffset
+        Erase TokLength
+        Erase TokNext
+        Erase TokChild
+        Erase TokTail
+    ElseIf TokensAllocated > TokenCount Then
+        TokensAllocated = TokenCount
+        ReDim Preserve TokType(TokensAllocated - 1&)
+        ReDim Preserve TokOffset(TokensAllocated - 1&)
+        ReDim Preserve TokLength(TokensAllocated - 1&)
+        ReDim Preserve TokNext(TokensAllocated - 1&)
+        ReDim Preserve TokChild(TokensAllocated - 1&)
+        ReDim Preserve TokTail(TokensAllocated - 1&)
+    End If
+End Sub
+
+Private Sub PrepareTokenBuffers(ByVal estTokens As Long)
+    Dim cap As Long
+    cap = estTokens
+    If cap < 64& Then cap = 64&
+    If TokensAllocated < cap Then
+        TokensAllocated = cap
+        ReDim TokType(TokensAllocated - 1&)
+        ReDim TokOffset(TokensAllocated - 1&)
+        ReDim TokLength(TokensAllocated - 1&)
+        ReDim TokNext(TokensAllocated - 1&)
+        ReDim TokChild(TokensAllocated - 1&)
+        ReDim TokTail(TokensAllocated - 1&)
+    End If
 End Sub
 
 Private Sub EnsureTokenCapacity()
     If TokenCount >= TokensAllocated Then
-        TokensAllocated = TokensAllocated * 2&
+        If TokensAllocated <= 0& Then
+            TokensAllocated = 64&
+        Else
+            TokensAllocated = TokensAllocated * 2&
+        End If
         ReDim Preserve TokType(TokensAllocated - 1&)
         ReDim Preserve TokOffset(TokensAllocated - 1&)
         ReDim Preserve TokLength(TokensAllocated - 1&)
@@ -118,250 +165,364 @@ Public Property Get Strict() As Boolean
     Strict = m_Strict
 End Property
 
+Public Property Get CompareMode() As Long
+    CompareMode = m_CompareMode
+End Property
 
+Public Property Let CompareMode(ByVal value As Long)
+    If value = vbBinaryCompare Then
+        m_CompareMode = vbBinaryCompare
+    Else
+        m_CompareMode = vbTextCompare
+    End If
+End Property
+
+Public Property Get LastErrorContext() As String
+    LastErrorContext = m_LastErrorContext
+End Property
+
+Private Sub ClearEmptyPayload()
+    TokenCount = 0
+    JsonByteLength = 0
+    m_LastErrorContext = ""
+    Erase JsonBytes
+End Sub
+
+Private Sub RaiseParseError(ByVal errOffset As Long, ByVal bytePos As Long, ByVal msg As String)
+    m_LastErrorContext = GetContextChunk(bytePos)
+    TokenCount = 0
+    JsonByteLength = 0
+    Erase JsonBytes
+    Err.Raise vbObjectError + errOffset, "JSonFast", "Pos " & CStr(bytePos) & " - " & msg
+End Sub
 
 Public Sub Parse(ByRef vntJson As Variant)
-    Dim lBytePos As Long
     Dim lLen As Long
     Dim lSize As Long
-    Dim rootByte As Byte
 
     If VarType(vntJson) = vbString Then
         lLen = Len(vntJson)
-        If lLen = 0 Then GoTo EmptyPayload
+        If lLen = 0 Then
+            ClearEmptyPayload
+            Exit Sub
+        End If
 
         lSize = WideCharToMultiByte(CP_UTF8, 0&, ByVal StrPtr(vntJson), lLen, 0&, 0&, 0&, 0&)
-        If lSize <= 0 Then GoTo EmptyPayload
-        
-        ReDim JsonBytes(lSize - 1) As Byte
+        If lSize <= 0 Then
+            ClearEmptyPayload
+            Exit Sub
+        End If
+
+        ReDim JsonBytes(lSize - 1&) As Byte
         lSize = WideCharToMultiByte(CP_UTF8, 0&, ByVal StrPtr(vntJson), lLen, ByVal VarPtr(JsonBytes(0)), lSize, 0&, 0&)
     ElseIf VarType(vntJson) = (vbByte Or vbArray) Then
         JsonBytes = vntJson
     Else
-        Debug.Print "CRASH CONTEXT:" & vbCrLf & GetContextChunk(lBytePos)
-        Err.Raise vbObjectError + 5001, "JSonFast", "Pos " & lBytePos & " - Invalid data source passed to Parse()"
+        ClearEmptyPayload
+        Err.Raise vbObjectError + 5001, "JSonFast", "Pos 0 - Invalid data source passed to Parse()"
     End If
 
-    On Error GoTo ErrorHandle
-    JsonByteLength = UBound(JsonBytes) + 1
+    On Error GoTo EmptyArr
+    JsonByteLength = UBound(JsonBytes) - LBound(JsonBytes) + 1&
+    If LBound(JsonBytes) <> 0 Then
+        Dim tmpBytes() As Byte
+        ReDim tmpBytes(JsonByteLength - 1&) As Byte
+        CopyMemory ByVal VarPtr(tmpBytes(0)), ByVal VarPtr(JsonBytes(LBound(JsonBytes))), JsonByteLength
+        JsonBytes = tmpBytes
+    End If
     On Error GoTo 0
 
-    TokenCount = 0
+    If JsonByteLength <= 0 Then
+        ClearEmptyPayload
+        Exit Sub
+    End If
 
-    If JsonByteLength >= 3 Then
+    ParseCurrentBuffer
+    Exit Sub
+
+EmptyArr:
+    On Error GoTo 0
+    ClearEmptyPayload
+End Sub
+
+Public Sub ParseBytes(ByRef bytes() As Byte)
+    Dim lb As Long
+    Dim ub As Long
+
+    On Error GoTo EmptyArr
+    lb = LBound(bytes)
+    ub = UBound(bytes)
+    On Error GoTo 0
+
+    If ub < lb Then
+        ClearEmptyPayload
+        Exit Sub
+    End If
+
+    JsonByteLength = ub - lb + 1&
+    ReDim JsonBytes(JsonByteLength - 1&) As Byte
+    CopyMemory ByVal VarPtr(JsonBytes(0)), ByVal VarPtr(bytes(lb)), JsonByteLength
+    ParseCurrentBuffer
+    Exit Sub
+
+EmptyArr:
+    On Error GoTo 0
+    ClearEmptyPayload
+End Sub
+
+Public Sub ParseFile(ByVal sPath As String)
+    Dim fNum As Integer
+    Dim fLen As Long
+
+    If LenB(sPath) = 0 Then
+        ClearEmptyPayload
+        Err.Raise vbObjectError + 5001, "JSonFast", "Empty file path passed to ParseFile()"
+    End If
+
+    fNum = FreeFile
+    Open sPath For Binary Access Read As #fNum
+    fLen = LOF(fNum)
+    If fLen <= 0 Then
+        Close #fNum
+        ClearEmptyPayload
+        Exit Sub
+    End If
+    ReDim JsonBytes(fLen - 1&) As Byte
+    Get #fNum, , JsonBytes
+    Close #fNum
+
+    JsonByteLength = fLen
+    ParseCurrentBuffer
+End Sub
+
+Private Sub ParseCurrentBuffer()
+    Dim lBytePos As Long
+    Dim rootByte As Byte
+
+    TokenCount = 0
+    m_LastErrorContext = ""
+
+    If JsonByteLength >= 3& Then
         If JsonBytes(0) = 239 And JsonBytes(1) = 187 And JsonBytes(2) = 191 Then
-            lBytePos = 3
+            lBytePos = 3&
         End If
     End If
 
     SkipWhitespace lBytePos
-    If lBytePos >= JsonByteLength Then GoTo EmptyPayload
+    If lBytePos >= JsonByteLength Then
+        ClearEmptyPayload
+        Exit Sub
+    End If
+
+    PrepareTokenBuffers JsonByteLength \ 6&
 
     rootByte = JsonBytes(lBytePos)
-
     If rootByte = 123 Then
-        ParseObject lBytePos, -1&
+        ParseObject lBytePos, -1&, 1&
     ElseIf rootByte = 91 Then
-        ParseArray lBytePos, -1&
+        ParseArray lBytePos, -1&, 1&
     Else
-        Debug.Print "CRASH CONTEXT:" & vbCrLf & GetContextChunk(lBytePos)
-        Err.Raise vbObjectError + 5002, "JSonFast", "Pos " & lBytePos & " - JSON payload must start with '{' or '['"
+        RaiseParseError 5002, lBytePos, "JSON payload must start with '{' or '['"
     End If
 
     If m_Strict Then
         SkipWhitespace lBytePos
         If lBytePos < JsonByteLength Then
-            Debug.Print "CRASH CONTEXT:" & vbCrLf & GetContextChunk(lBytePos)
-            Err.Raise vbObjectError + 5011, "JSonFast", "Pos " & lBytePos & " - Trailing content after root value"
+            RaiseParseError 5011, lBytePos, "Trailing content after root value"
         End If
     End If
 
-    If TokenCount > 0 Then
-        TokensAllocated = TokenCount
-        ReDim Preserve TokType(TokensAllocated - 1&)
-        ReDim Preserve TokOffset(TokensAllocated - 1&)
-        ReDim Preserve TokLength(TokensAllocated - 1&)
-        ReDim Preserve TokNext(TokensAllocated - 1&)
-        ReDim Preserve TokChild(TokensAllocated - 1&)
-        ReDim Preserve TokTail(TokensAllocated - 1&)
-    End If
-
-    Exit Sub
-
-EmptyPayload:
-    TokenCount = 0
-    Erase JsonBytes
-    JsonByteLength = 0
-    Exit Sub
-
-ErrorHandle:
-    Debug.Print "CRASH CONTEXT:" & vbCrLf & GetContextChunk(lBytePos)
-    Erase JsonBytes
-    JsonByteLength = 0
-    Err.Raise vbObjectError + 5003, "JSonFast", "Pos " & lBytePos & " - Parse() error occurred. " & Err.Description
+    TrimExcess
 End Sub
 
-Private Function ParseObject(ByRef lBytePos As Long, ByVal parentIdx As Long) As Long
+Private Function ParseObject(ByRef lBytePos As Long, ByVal parentIdx As Long, ByVal depth As Long) As Long
     Dim currentIdx As Long
     Dim lastElementIdx As Long
+    Dim sawComma As Boolean
+    Dim closeIdx As Long
+    Dim keyIdx As Long
+    Dim valIdx As Long
+    Dim nextByte As Byte
+
+    If depth > MAX_DEPTH Then
+        RaiseParseError 5013, lBytePos, "Maximum JSON nesting depth exceeded"
+    End If
 
     EnsureTokenCapacity
     currentIdx = TokenCount
-    TokenCount = TokenCount + 1
+    TokenCount = TokenCount + 1&
 
     TokType(currentIdx) = TOK_OBJECT_OPEN
     TokOffset(currentIdx) = lBytePos
-    TokLength(currentIdx) = 1
-    TokNext(currentIdx) = -1
-    TokChild(currentIdx) = -1
-    TokTail(currentIdx) = -1
+    TokLength(currentIdx) = 1&
+    TokNext(currentIdx) = -1&
+    TokChild(currentIdx) = -1&
+    TokTail(currentIdx) = -1&
 
-    ' Link container to parent container vertically only
-    If parentIdx <> -1 Then
-        If TokChild(parentIdx) = -1 Then TokChild(parentIdx) = currentIdx
+    If parentIdx <> -1& Then
+        If TokChild(parentIdx) = -1& Then TokChild(parentIdx) = currentIdx
     End If
 
-    lBytePos = lBytePos + 1    ' Skip '{'
-    lastElementIdx = -1
+    lBytePos = lBytePos + 1&    ' Skip '{'
+    lastElementIdx = -1&
+    sawComma = False
 
     Do
         SkipWhitespace lBytePos
-        If lBytePos >= JsonByteLength Then Exit Do
+        If lBytePos >= JsonByteLength Then
+            RaiseParseError 5005, lBytePos, "Unexpected EOF inside object"
+        End If
 
         If JsonBytes(lBytePos) = 125 Then    ' '}'
-            lBytePos = lBytePos + 1
+            If m_Strict And sawComma Then
+                RaiseParseError 5005, lBytePos, "Trailing comma in object"
+            End If
+            lBytePos = lBytePos + 1&
             EnsureTokenCapacity
-            Dim closeIdx As Long
             closeIdx = TokenCount
-            TokenCount = TokenCount + 1
+            TokenCount = TokenCount + 1&
             TokType(closeIdx) = TOK_OBJECT_CLOSE
-            TokOffset(closeIdx) = lBytePos - 1
-            TokLength(closeIdx) = 1
-            TokNext(closeIdx) = -1
+            TokOffset(closeIdx) = lBytePos - 1&
+            TokLength(closeIdx) = 1&
+            TokNext(closeIdx) = -1&
             TokChild(closeIdx) = currentIdx
-            TokNext(currentIdx) = closeIdx
+            TokTail(closeIdx) = -1&
+            TokTail(currentIdx) = closeIdx
             ParseObject = currentIdx
             Exit Function
         End If
 
-        ' Parse Key and register it as an immediate sibling of the object container
-        Dim keyIdx As Long
+        sawComma = False
+        If JsonBytes(lBytePos) <> 34 Then
+            RaiseParseError 5004, lBytePos, "Expected string property key (found ASCII " & CStr(JsonBytes(lBytePos)) & ")"
+        End If
+
         keyIdx = ConsumeString(lBytePos, currentIdx, TOK_KEY)
 
-        If lastElementIdx = -1 Then
+        If lastElementIdx = -1& Then
             TokChild(currentIdx) = keyIdx
-            TokTail(currentIdx) = keyIdx
         Else
             TokNext(lastElementIdx) = keyIdx
-            TokTail(currentIdx) = keyIdx
         End If
         lastElementIdx = keyIdx
 
         SkipWhitespace lBytePos
-        If lBytePos >= JsonByteLength Then Err.Raise vbObjectError + 5004, "JSonFast", "Unexpected EOF waiting for ':'"
-        If JsonBytes(lBytePos) <> 58 Then Err.Raise vbObjectError + 5004, "JSonFast", "Expected ':' delimiter"
-        lBytePos = lBytePos + 1    ' Skip ':'
+        If lBytePos >= JsonByteLength Then
+            RaiseParseError 5004, lBytePos, "Unexpected EOF waiting for ':'"
+        End If
+        If JsonBytes(lBytePos) <> 58 Then
+            RaiseParseError 5004, lBytePos, "Expected ':' delimiter"
+        End If
+        lBytePos = lBytePos + 1&    ' Skip ':'
 
-        ' Parse Value and explicitly map it as a child of the matching key
-        Dim valIdx As Long
-        valIdx = ParseValue(lBytePos, keyIdx)
+        valIdx = ParseValue(lBytePos, keyIdx, depth + 1&)
         TokChild(keyIdx) = valIdx
 
         SkipWhitespace lBytePos
-        If lBytePos >= JsonByteLength Then Exit Do
+        If lBytePos >= JsonByteLength Then
+            RaiseParseError 5005, lBytePos, "Unexpected EOF inside object"
+        End If
 
-        Dim nextByte As Byte
         nextByte = JsonBytes(lBytePos)
-
         If nextByte = 44 Then
-            lBytePos = lBytePos + 1
-        ElseIf nextByte = 125 Then
-            ' Handled on loop iteration boundary check
-        Else
-            Err.Raise vbObjectError + 5005, "JSonFast", "Expected ',' or '}' structural separator (Found ASCII " & nextByte & " at pos " & lBytePos & ")"
+            lBytePos = lBytePos + 1&
+            sawComma = True
+        ElseIf nextByte <> 125 Then
+            RaiseParseError 5005, lBytePos, "Expected ',' or '}' (found ASCII " & CStr(nextByte) & ")"
         End If
     Loop
 
     ParseObject = currentIdx
 End Function
 
-Private Function ParseArray(ByRef lBytePos As Long, ByVal parentIdx As Long) As Long
+Private Function ParseArray(ByRef lBytePos As Long, ByVal parentIdx As Long, ByVal depth As Long) As Long
     Dim currentIdx As Long
     Dim lastElementIdx As Long
+    Dim sawComma As Boolean
+    Dim closeIdx As Long
+    Dim valIdx As Long
+    Dim nextByte As Byte
+
+    If depth > MAX_DEPTH Then
+        RaiseParseError 5013, lBytePos, "Maximum JSON nesting depth exceeded"
+    End If
 
     EnsureTokenCapacity
     currentIdx = TokenCount
-    TokenCount = TokenCount + 1
+    TokenCount = TokenCount + 1&
 
     TokType(currentIdx) = TOK_ARRAY_OPEN
     TokOffset(currentIdx) = lBytePos
-    TokLength(currentIdx) = 1
-    TokNext(currentIdx) = -1
-    TokChild(currentIdx) = -1
-    TokTail(currentIdx) = -1
+    TokLength(currentIdx) = 1&
+    TokNext(currentIdx) = -1&
+    TokChild(currentIdx) = -1&
+    TokTail(currentIdx) = -1&
 
-    ' Link container to parent container vertically only
-    If parentIdx <> -1 Then
-        If TokChild(parentIdx) = -1 Then TokChild(parentIdx) = currentIdx
+    If parentIdx <> -1& Then
+        If TokChild(parentIdx) = -1& Then TokChild(parentIdx) = currentIdx
     End If
 
-    lBytePos = lBytePos + 1    ' Skip '['
-    lastElementIdx = -1
+    lBytePos = lBytePos + 1&    ' Skip '['
+    lastElementIdx = -1&
+    sawComma = False
 
     Do
         SkipWhitespace lBytePos
-        If lBytePos >= JsonByteLength Then Exit Do
+        If lBytePos >= JsonByteLength Then
+            RaiseParseError 5006, lBytePos, "Unexpected EOF inside array"
+        End If
 
         If JsonBytes(lBytePos) = 93 Then    ' ']'
-            lBytePos = lBytePos + 1
+            If m_Strict And sawComma Then
+                RaiseParseError 5006, lBytePos, "Trailing comma in array"
+            End If
+            lBytePos = lBytePos + 1&
             EnsureTokenCapacity
-            Dim closeIdx As Long
             closeIdx = TokenCount
-            TokenCount = TokenCount + 1
+            TokenCount = TokenCount + 1&
             TokType(closeIdx) = TOK_ARRAY_CLOSE
-            TokOffset(closeIdx) = lBytePos - 1
-            TokLength(closeIdx) = 1
-            TokNext(closeIdx) = -1
+            TokOffset(closeIdx) = lBytePos - 1&
+            TokLength(closeIdx) = 1&
+            TokNext(closeIdx) = -1&
             TokChild(closeIdx) = currentIdx
-            TokNext(currentIdx) = closeIdx
+            TokTail(closeIdx) = -1&
+            TokTail(currentIdx) = closeIdx
             ParseArray = currentIdx
             Exit Function
         End If
 
-        Dim valIdx As Long
-        valIdx = ParseValue(lBytePos, currentIdx)
+        sawComma = False
+        valIdx = ParseValue(lBytePos, currentIdx, depth + 1&)
 
-        ' Array values are tracked horizontally straight inside the array container
-        If lastElementIdx = -1 Then
+        If lastElementIdx = -1& Then
             TokChild(currentIdx) = valIdx
-            TokTail(currentIdx) = valIdx
         Else
             TokNext(lastElementIdx) = valIdx
-            TokTail(currentIdx) = valIdx
         End If
         lastElementIdx = valIdx
 
         SkipWhitespace lBytePos
-        If lBytePos >= JsonByteLength Then Exit Do
+        If lBytePos >= JsonByteLength Then
+            RaiseParseError 5006, lBytePos, "Unexpected EOF inside array"
+        End If
 
-        Dim nextByte As Byte
         nextByte = JsonBytes(lBytePos)
-
         If nextByte = 44 Then
-            lBytePos = lBytePos + 1
-        ElseIf nextByte = 93 Then
-            ' Handled on loop iteration boundary check
-        Else
-            Err.Raise vbObjectError + 5006, "JSonFast", "Expected ',' or ']' sequence block separator (Found ASCII " & nextByte & " at pos " & lBytePos & ")"
+            lBytePos = lBytePos + 1&
+            sawComma = True
+        ElseIf nextByte <> 93 Then
+            RaiseParseError 5006, lBytePos, "Expected ',' or ']' (found ASCII " & CStr(nextByte) & ")"
         End If
     Loop
 
     ParseArray = currentIdx
 End Function
 
-Private Function ParseValue(ByRef lBytePos As Long, ByVal parentIdx As Long) As Long
+Private Function ParseValue(ByRef lBytePos As Long, ByVal parentIdx As Long, ByVal depth As Long) As Long
     SkipWhitespace lBytePos
-    If lBytePos >= JsonByteLength Then Exit Function
+    If lBytePos >= JsonByteLength Then
+        RaiseParseError 5007, lBytePos, "Unexpected EOF waiting for JSON value"
+    End If
 
     Dim targetByte As Byte
     Dim thisValIdx As Long
@@ -373,9 +534,9 @@ Private Function ParseValue(ByRef lBytePos As Long, ByVal parentIdx As Long) As 
         Case 34:
             thisValIdx = ConsumeString(lBytePos, parentIdx, TOK_STRING)
         Case 123:
-            thisValIdx = ParseObject(lBytePos, parentIdx)    ' Correctly maps object token index
+            thisValIdx = ParseObject(lBytePos, parentIdx, depth)
         Case 91:
-            thisValIdx = ParseArray(lBytePos, parentIdx)  ' Correctly maps array token index
+            thisValIdx = ParseArray(lBytePos, parentIdx, depth)
         Case 116:
             thisValIdx = ConsumeLiteral(lBytePos, parentIdx, TOK_TRUE, 4&)
         Case 102:
@@ -385,7 +546,7 @@ Private Function ParseValue(ByRef lBytePos As Long, ByVal parentIdx As Long) As 
         Case 45, 48 To 57:
             thisValIdx = ConsumeNumber(lBytePos, parentIdx)
         Case Else
-            Err.Raise vbObjectError + 5007, "JSonFast", "Invalid lexical character (ASCII " & targetByte & ") at pos " & lBytePos
+            RaiseParseError 5007, lBytePos, "Invalid lexical character (ASCII " & CStr(targetByte) & ")"
     End Select
 
     ParseValue = thisValIdx
@@ -424,8 +585,8 @@ Private Function ConsumeString(ByRef lBytePos As Long, ByVal parentIdx As Long, 
     Loop
     lBytePos = lEnd + 1
 
-    If lBytePos > JsonByteLength + 1 Then
-        Err.Raise vbObjectError + 5008, "JSonFast", "Unterminated string sequence in structural payload"
+    If lBytePos > JsonByteLength Then
+        RaiseParseError 5008, lStart - 1&, "Unterminated string sequence in payload"
     End If
 
     EnsureTokenCapacity
@@ -486,37 +647,32 @@ Private Function ConsumeLiteral(ByRef lBytePos As Long, ByVal parentIdx As Long,
     TokTail(thisTokenIdx) = -1
 
 
+    If ((lLength <> 4) And (lLength <> 5)) Or ((lBytePos + lLength) > JsonByteLength) Then
+        RaiseParseError 5010, lBytePos, "Unexpected EOF in literal"
+    End If
+
     If m_Strict Then
+        Select Case tType
+            Case TOK_TRUE
+                If JsonBytes(lBytePos) <> 116 Or JsonBytes(lBytePos + 1) <> 114 Or _
+                   JsonBytes(lBytePos + 2) <> 117 Or JsonBytes(lBytePos + 3) <> 101 Then
+                    bBadLiteral = True
+                End If
 
-        If ((lLength <> 4) And (lLength <> 5)) Or ((lBytePos + lLength) > JsonByteLength) Then
-            bBadLiteral = True
-        Else
-            Select Case tType
-                Case TOK_TRUE
-                    If JsonBytes(lBytePos) <> 116 Or JsonBytes(lBytePos + 1) <> 114 Or _
-                       JsonBytes(lBytePos + 2) <> 117 Or JsonBytes(lBytePos + 3) <> 101 Then
-                        bBadLiteral = True
-                    End If
+            Case TOK_FALSE
+                If JsonBytes(lBytePos) <> 102 Or JsonBytes(lBytePos + 1) <> 97 Or _
+                   JsonBytes(lBytePos + 2) <> 108 Or JsonBytes(lBytePos + 3) <> 115 Or _
+                   JsonBytes(lBytePos + 4) <> 101 Then
+                    bBadLiteral = True
+                End If
 
-                Case TOK_FALSE
-                    If JsonBytes(lBytePos) <> 102 Or JsonBytes(lBytePos + 1) <> 97 Or _
-                       JsonBytes(lBytePos + 2) <> 108 Or JsonBytes(lBytePos + 3) <> 115 Or _
-                       JsonBytes(lBytePos + 4) <> 101 Then
-                        bBadLiteral = True
-                    End If
-
-                Case TOK_NULL
-                    If JsonBytes(lBytePos) <> 110 Or JsonBytes(lBytePos + 1) <> 117 Or _
-                       JsonBytes(lBytePos + 2) <> 108 Or JsonBytes(lBytePos + 3) <> 108 Then
-                        bBadLiteral = True
-                    End If
-
-                Case Else
-                    'sum ting wong
-
-            End Select
-        End If
-        If bBadLiteral Then Err.Raise vbObjectError + 5010, "JSonFast", "Invalid or malformed literal"
+            Case TOK_NULL
+                If JsonBytes(lBytePos) <> 110 Or JsonBytes(lBytePos + 1) <> 117 Or _
+                   JsonBytes(lBytePos + 2) <> 108 Or JsonBytes(lBytePos + 3) <> 108 Then
+                    bBadLiteral = True
+                End If
+        End Select
+        If bBadLiteral Then RaiseParseError 5010, lBytePos, "Invalid or malformed literal."
     End If
 
 
@@ -672,7 +828,7 @@ Public Function GetRaw(ByVal sPath As String) As String
 
     ' for containers use the matching close token so the slice includes the full structure
     If TokType(targetIdx) = TOK_OBJECT_OPEN Or TokType(targetIdx) = TOK_ARRAY_OPEN Then
-        closeIdx = TokNext(targetIdx)
+        closeIdx = TokTail(targetIdx)
         If closeIdx = -1 Then Exit Function
         lStart = TokOffset(targetIdx)
         lEnd = TokOffset(closeIdx) + TokLength(closeIdx)
@@ -699,15 +855,178 @@ Public Function Exists(ByVal sPath As String) As Boolean
     Exists = (targetIdx <> -1)
 End Function
 
+Private Function NormalizePath(ByVal sPath As String) As String
+    Dim n As Long
+    Dim startPos As Long
+    Dim endPos As Long
+
+    n = Len(sPath)
+    If n <= 0 Then Exit Function
+    startPos = 1
+    endPos = n
+    If AscW(Mid$(sPath, 1, 1)) = 47 Then startPos = 2
+    If endPos >= startPos Then
+        If AscW(Mid$(sPath, endPos, 1)) = 47 Then endPos = endPos - 1
+    End If
+    If startPos > endPos Then
+        NormalizePath = ""
+    ElseIf startPos = 1 And endPos = n Then
+        NormalizePath = sPath
+    Else
+        NormalizePath = Mid$(sPath, startPos, endPos - startPos + 1)
+    End If
+End Function
+
+Private Function TryParseArrayIndex(ByVal sSeg As String, ByRef outIdx As Long) As Boolean
+    Dim n As Long
+    Dim acc As Long
+    Dim i As Long
+    Dim ch As Long
+
+    n = Len(sSeg)
+    If n <= 0 Or n > 9 Then Exit Function
+    For i = 1 To n
+        ch = AscW(Mid$(sSeg, i, 1))
+        If ch < 48 Or ch > 57 Then Exit Function
+        acc = acc * 10& + (ch - 48&)
+    Next i
+    outIdx = acc
+    TryParseArrayIndex = True
+End Function
+
+Private Function BytesContainByte(ByVal off As Long, ByVal length As Long, ByVal target As Byte) As Boolean
+    Dim i As Long
+    Dim endPos As Long
+    endPos = off + length - 1&
+    For i = off To endPos
+        If JsonBytes(i) = target Then
+            BytesContainByte = True
+            Exit Function
+        End If
+    Next i
+End Function
+
+Private Sub PrepareSearchKeyUtf8(ByVal sKey As String, ByRef outBytes() As Byte, ByRef outLen As Long, ByRef outIsAscii As Boolean)
+    Dim n As Long
+    Dim allAscii As Boolean
+    Dim i As Long
+    Dim ch As Long
+    Dim cb As Long
+
+    n = Len(sKey)
+    If n <= 0 Then
+        Erase outBytes
+        outLen = 0
+        outIsAscii = True
+        Exit Sub
+    End If
+
+    allAscii = True
+    For i = 1 To n
+        ch = AscW(Mid$(sKey, i, 1))
+        If ch < 0 Or ch >= 128 Then
+            allAscii = False
+            Exit For
+        End If
+    Next i
+
+    If allAscii Then
+        ReDim outBytes(n - 1&) As Byte
+        For i = 1 To n
+            outBytes(i - 1&) = CByte(AscW(Mid$(sKey, i, 1)))
+        Next i
+        outLen = n
+        outIsAscii = True
+    Else
+        cb = WideCharToMultiByte(CP_UTF8, 0&, ByVal StrPtr(sKey), n, 0&, 0&, 0&, 0&)
+        If cb <= 0 Then
+            Erase outBytes
+            outLen = 0
+        Else
+            ReDim outBytes(cb - 1&) As Byte
+            WideCharToMultiByte CP_UTF8, 0&, ByVal StrPtr(sKey), n, ByVal VarPtr(outBytes(0)), cb, 0&, 0&
+            outLen = cb
+        End If
+        outIsAscii = False
+    End If
+End Sub
+
+Private Function KeyMatchesTarget(ByVal keyTokIdx As Long, ByVal sTarget As String, ByRef targetUtf8() As Byte, ByVal targetLen As Long, ByVal targetIsAscii As Boolean) As Boolean
+    Dim tokOff As Long
+    Dim tokLen As Long
+    Dim i As Long
+    Dim rb As Byte
+    Dim tb As Byte
+
+    tokOff = TokOffset(keyTokIdx)
+    tokLen = TokLength(keyTokIdx)
+
+    If tokLen <> targetLen Then
+        If BytesContainByte(tokOff, tokLen, 92) Then
+            KeyMatchesTarget = (StrComp(ResolveValueString(keyTokIdx), sTarget, m_CompareMode) = 0)
+        End If
+        Exit Function
+    End If
+
+    If tokLen = 0 Then
+        KeyMatchesTarget = True
+        Exit Function
+    End If
+
+    If m_CompareMode = vbBinaryCompare Then
+        For i = 0 To tokLen - 1&
+            rb = JsonBytes(tokOff + i)
+            If rb = 92 Then
+                KeyMatchesTarget = (StrComp(ResolveValueString(keyTokIdx), sTarget, m_CompareMode) = 0)
+                Exit Function
+            End If
+            If rb <> targetUtf8(i) Then Exit Function
+        Next i
+        KeyMatchesTarget = True
+    Else
+        If targetIsAscii Then
+            For i = 0 To tokLen - 1&
+                rb = JsonBytes(tokOff + i)
+                If rb = 92 Then
+                    KeyMatchesTarget = (StrComp(ResolveValueString(keyTokIdx), sTarget, m_CompareMode) = 0)
+                    Exit Function
+                End If
+                If rb >= 128 Then Exit Function
+                tb = targetUtf8(i)
+                If rb <> tb Then
+                    If rb >= 97 And rb <= 122 Then rb = rb - 32
+                    If tb >= 97 And tb <= 122 Then tb = tb - 32
+                    If rb <> tb Then Exit Function
+                End If
+            Next i
+            KeyMatchesTarget = True
+        Else
+            If BytesContainByte(tokOff, tokLen, 92) Then
+                KeyMatchesTarget = (StrComp(ResolveValueString(keyTokIdx), sTarget, m_CompareMode) = 0)
+                Exit Function
+            End If
+            KeyMatchesTarget = (StrComp(StringFromBytes(tokOff, tokLen), sTarget, m_CompareMode) = 0)
+        End If
+    End If
+End Function
+
 Private Function NavigateToPath(ByVal startIdx As Long, ByVal sPath As String) As Long
     Dim segments() As String
     Dim currentIdx As Long
     Dim i As Long
     Dim sTargetSegment As String
     Dim bFound As Boolean
+    Dim targetUtf8() As Byte
+    Dim targetLen As Long
+    Dim targetIsAscii As Boolean
+    Dim childIdx As Long
+    Dim targetArrIdx As Long
+    Dim arrayWalker As Long
+    Dim currentArrPos As Long
 
-    NavigateToPath = -1
+    NavigateToPath = -1&
     If TokenCount = 0 Then Exit Function
+    sPath = NormalizePath(sPath)
     If LenB(sPath) = 0 Then
         NavigateToPath = startIdx
         Exit Function
@@ -717,30 +1036,26 @@ Private Function NavigateToPath(ByVal startIdx As Long, ByVal sPath As String) A
     currentIdx = startIdx
 
     For i = LBound(segments) To UBound(segments)
-        ' Safety verification check: prevent subscript out of range errors
         If currentIdx < 0 Or currentIdx >= TokenCount Then
-            NavigateToPath = -1
+            NavigateToPath = -1&
             Exit Function
         End If
 
         sTargetSegment = segments(i)
         bFound = False
 
-        ' 1. If currently pointing directly to a KEY token, jump inside its value container
         If TokType(currentIdx) = TOK_KEY Then
             currentIdx = TokChild(currentIdx)
-            If currentIdx = -1 Then Exit Function
+            If currentIdx = -1& Then Exit Function
         End If
 
-        ' 2. If current node is an Object Container, scan horizontally across child keys
         If TokType(currentIdx) = TOK_OBJECT_OPEN Then
-            Dim childIdx As Long
+            PrepareSearchKeyUtf8 sTargetSegment, targetUtf8, targetLen, targetIsAscii
             childIdx = TokChild(currentIdx)
 
-            Do While childIdx <> -1
+            Do While childIdx <> -1&
                 If TokType(childIdx) = TOK_KEY Then
-                    ' Lazy evaluation: extract key text value on-the-fly to compare
-                    If StrComp(ResolveValueString(childIdx), sTargetSegment, vbTextCompare) = 0 Then
+                    If KeyMatchesTarget(childIdx, sTargetSegment, targetUtf8, targetLen, targetIsAscii) Then
                         currentIdx = childIdx
                         bFound = True
                         Exit Do
@@ -749,36 +1064,29 @@ Private Function NavigateToPath(ByVal startIdx As Long, ByVal sPath As String) A
                 childIdx = TokNext(childIdx)
             Loop
 
-            ' 3. If current node is an Array Container, evaluate the numerical segment index position
         ElseIf TokType(currentIdx) = TOK_ARRAY_OPEN Then
-            If IsNumeric(sTargetSegment) Then
-                Dim targetArrIdx As Long
-                Dim arrayWalker As Long
-                Dim currentArrPos As Long
-
-                targetArrIdx = CLng(sTargetSegment)
+            If TryParseArrayIndex(sTargetSegment, targetArrIdx) Then
                 arrayWalker = TokChild(currentIdx)
                 currentArrPos = 0
 
-                Do While arrayWalker <> -1
+                Do While arrayWalker <> -1&
                     If currentArrPos = targetArrIdx Then
                         currentIdx = arrayWalker
                         bFound = True
                         Exit Do
                     End If
-                    currentArrPos = currentArrPos + 1
+                    currentArrPos = currentArrPos + 1&
                     arrayWalker = TokNext(arrayWalker)
                 Loop
             End If
         End If
 
         If Not bFound Then
-            NavigateToPath = -1
+            NavigateToPath = -1&
             Exit Function
         End If
     Next i
 
-    ' Resolve structural value mappings cleanly
     If currentIdx >= 0 And currentIdx < TokenCount Then
         If TokType(currentIdx) = TOK_KEY Then
             NavigateToPath = TokChild(currentIdx)
@@ -786,7 +1094,7 @@ Private Function NavigateToPath(ByVal startIdx As Long, ByVal sPath As String) A
             NavigateToPath = currentIdx
         End If
     Else
-        NavigateToPath = -1
+        NavigateToPath = -1&
     End If
 End Function
 
@@ -815,22 +1123,6 @@ End Function
 
 'Low-level token access
 
-'===========================================================
-''example useage (note: this will require TOK_* consts public access)
-'Dim root As Long
-'root = 0   ' after Parse, root is always index 0 for a top-level object/array
-
-'If parser.GetTokenType(root) = TOK_ARRAY_OPEN Then
-    'Dim child As Long
-    'child = parser.GetFirstChild(root)
-    'Do While child <> -1
-        ' 'child is the value token
-        'Debug.Print parser.GetValueString(child)
-        'child = parser.GetNextSibling(child)
-   ' Loop
-'End If
-'=========================================================
-
 Public Function GetTokenType(ByVal Index As Long) As Byte
     If Index < 0 Or Index >= TokenCount Then Exit Function
     GetTokenType = TokType(Index)
@@ -853,8 +1145,6 @@ Public Function GetNextSibling(ByVal Index As Long) As Long
         End If
     End If
 End Function
-
-
 
 Public Function GetValueString(ByVal Index As Long) As String
     If Index < 0 Or Index >= TokenCount Then Exit Function
@@ -887,16 +1177,21 @@ End Function
 
 Public Function GetObjectValue(ByVal objectIndex As Long, ByVal sKey As String) As Long
     Dim child As Long
+    Dim targetUtf8() As Byte
+    Dim targetLen As Long
+    Dim targetIsAscii As Boolean
 
-    GetObjectValue = -1
+    GetObjectValue = -1&
     If objectIndex < 0 Or objectIndex >= TokenCount Then Exit Function
     If TokType(objectIndex) <> TOK_OBJECT_OPEN Then Exit Function
     If LenB(sKey) = 0 Then Exit Function
 
+    PrepareSearchKeyUtf8 sKey, targetUtf8, targetLen, targetIsAscii
+
     child = TokChild(objectIndex)
-    Do While child <> -1
+    Do While child <> -1&
         If TokType(child) = TOK_KEY Then
-            If StrComp(ResolveValueString(child), sKey, vbTextCompare) = 0 Then
+            If KeyMatchesTarget(child, sKey, targetUtf8, targetLen, targetIsAscii) Then
                 GetObjectValue = TokChild(child)
                 Exit Function
             End If
@@ -958,7 +1253,7 @@ Private Function ResolveValueString(ByVal tokenIdx As Long) As String
                 ' AUTOMATIC UNESCAPING PASS:
                 ' Check if this specific string literal contains a backslash escape marker.
                 ' If it does, run it through UnEscape
-                If tType = TOK_STRING Then
+                If tType = TOK_STRING Or tType = TOK_KEY Then
                     If InStr(sRawValue, "\") > 0 Then
                         ResolveValueString = UnEscape(sRawValue)
                         Exit Function
@@ -982,6 +1277,7 @@ End Function
 
 Private Function StringFromBytes(ByVal lOffset As Long, ByVal lLength As Long) As String
     Dim lSize As Long
+    If lLength <= 0 Or lOffset < 0 Or (lOffset + lLength) > JsonByteLength Then Exit Function
     lSize = MultiByteToWideChar(CP_UTF8, 0&, ByVal VarPtr(JsonBytes(lOffset)), lLength, 0&, 0&)
     If lSize > 0 Then
         StringFromBytes = String$(lSize, 0)
@@ -989,15 +1285,8 @@ Private Function StringFromBytes(ByVal lOffset As Long, ByVal lLength As Long) A
     End If
 End Function
 
-
 Private Sub Class_Terminate()
-    Erase TokType
-    Erase TokOffset
-    Erase TokLength
-    Erase TokNext
-    Erase TokChild
-    Erase TokTail
-    Erase JsonBytes
+    Clear
 End Sub
 
 
@@ -1205,7 +1494,7 @@ Public Function Minify(ByVal strInput As String) As String
                 Case 32, 13, 10, 9    ' strip spaces, CR, LF, Tabs, and control characters
                     ' skip
                 Case Else
-                    'keep structural characters, numbers, and keys
+                    'keep characters, numbers, and keys
                     outArr(lDstIdx) = charCode
                     lDstIdx = lDstIdx + 1
             End Select
@@ -1319,7 +1608,7 @@ Public Function UnEscape(ByVal strInput As String) As String
     End If
 End Function
 
-Public Function PrettyPrint(ByVal sInput As String) As String
+Public Function PrettyPrint(ByVal sInput As String, Optional ByVal indentSpaces As Long = 2) As String
 
     Dim inArr() As Integer, outArr() As Integer
     Dim lSrcIdx As Long, lDstIdx As Long, lMaxOutLen As Long
@@ -1331,20 +1620,21 @@ Public Function PrettyPrint(ByVal sInput As String) As String
     Dim lLookIdx As Long
 
     If LenB(sInput) = 0 Then Exit Function
+    If indentSpaces < 1 Then indentSpaces = 1
 
     lInputLen = Len(sInput)
 
     ReDim inArr(lInputLen - 1)
     CopyMemory ByVal VarPtr(inArr(0)), ByVal StrPtr(sInput), lInputLen * 2&
 
-    lMaxOutLen = lInputLen * 4&
+    lMaxOutLen = lInputLen * (2& + indentSpaces)
     ReDim outArr(lMaxOutLen - 1)
 
     For lSrcIdx = 0 To lInputLen - 1
         charCode = inArr(lSrcIdx)
 
-        If lDstIdx >= lMaxOutLen - (lIndentLevel * 4& + 10&) Then
-            lMaxOutLen = lMaxOutLen + lInputLen
+        If lDstIdx >= lMaxOutLen - (lIndentLevel * indentSpaces + 10&) Then
+            lMaxOutLen = lMaxOutLen + lInputLen + (lIndentLevel * indentSpaces + 16&)
             ReDim Preserve outArr(lMaxOutLen - 1)
         End If
 
@@ -1400,7 +1690,7 @@ Public Function PrettyPrint(ByVal sInput As String) As String
                         outArr(lDstIdx) = 10
                         lDstIdx = lDstIdx + 1
 
-                        For k = 1 To lIndentLevel * 2&
+                        For k = 1 To lIndentLevel * indentSpaces
                             outArr(lDstIdx) = 32: lDstIdx = lDstIdx + 1
                         Next k
                     End If
@@ -1412,7 +1702,7 @@ Public Function PrettyPrint(ByVal sInput As String) As String
                     outArr(lDstIdx) = 10
                     lDstIdx = lDstIdx + 1
 
-                    For k = 1 To lIndentLevel * 2&
+                    For k = 1 To lIndentLevel * indentSpaces
                         outArr(lDstIdx) = 32: lDstIdx = lDstIdx + 1
                     Next k
 
@@ -1427,7 +1717,7 @@ Public Function PrettyPrint(ByVal sInput As String) As String
                     outArr(lDstIdx) = 10
                     lDstIdx = lDstIdx + 1
 
-                    For k = 1 To lIndentLevel * 2&
+                    For k = 1 To lIndentLevel * indentSpaces
                         outArr(lDstIdx) = 32: lDstIdx = lDstIdx + 1
                     Next k
 
@@ -1455,7 +1745,7 @@ End Function
 
 
 
-' parses an ISO 8601 date string from JsonBytes
+' parses an ISO 8601 date string from JsonBytes()
 Private Function ParseIsoDateFromBytes(RefBytes() As Byte, ByVal lOffset As Long, ByVal lLength As Long) As Date
     Dim lngYear As Long, lngMonth As Long, lngDay As Long
     Dim lngHour As Long, lngMinute As Long, lngSecond As Long
