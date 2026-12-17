@@ -1,0 +1,30 @@
+# Ensure VB6 project and source files always check out and archive with Windows CRLF
+*.vbp text eol=crlf
+*.vbg text eol=crlf
+*.frm text eol=crlf
+*.bas text eol=crlf
+*.cls text eol=crlf
+*.ctl text eol=crlf
+*.pag text eol=crlf
+*.dsr text eol=crlf
+*.dob text eol=crlf
+*.vbw text eol=crlf
+
+# Protect VB6 binary resource files from line-ending conversion
+*.frx binary
+*.ctx binary
+*.pgx binary
+*.dsx binary
+*.dox binary
+*.res binary
+*.tlb binary
+*.ocx binary
+*.dll binary
+*.exe binary
+*.ico binary
+*.cur binary
+*.bmp binary
+*.png binary
+*.gif binary
+*.jpg binary
+*.zip binary
